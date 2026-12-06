@@ -5,6 +5,7 @@ use crate::metrics::{InFlightGuard, Metrics};
 use crate::shield::{ClientPeer, RateLimiter, Shield, extract_client_ip};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
+use axum::http::uri::{Authority, Scheme};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
@@ -31,7 +32,7 @@ static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
-    pub upstream_base: String,
+    pub upstream_authority: Authority,
     pub client: UpstreamClient,
     pub shield: Arc<Shield>,
     pub rate_limiter: Arc<RateLimiter>,
@@ -52,7 +53,15 @@ impl AppState {
             .pool_idle_timeout(Duration::from_secs(config.server.pool_idle_timeout_secs))
             .build(connector);
 
-        let upstream_base = config.server.upstream_url.trim_end_matches('/').to_string();
+        let upstream_uri: Uri = config
+            .server
+            .upstream_url
+            .parse()
+            .expect("Config::validate guarantees valid upstream_url");
+        let upstream_authority = upstream_uri
+            .authority()
+            .cloned()
+            .expect("Config::validate guarantees upstream authority");
 
         Self {
             shield: Arc::new(Shield::new(&config.shield)),
@@ -60,7 +69,7 @@ impl AppState {
             concurrency: Arc::new(ConcurrencyGuard::new(&config.concurrency)),
             cache: Arc::new(ResponseCache::new(&config.cache)),
             metrics: Arc::new(Metrics::new()),
-            upstream_base,
+            upstream_authority,
             client,
             config: Arc::new(config),
         }
@@ -75,8 +84,8 @@ pub async fn handle_request(
     Metrics::inc(&state.metrics.requests_total);
     let in_flight = InFlightGuard::new(Arc::clone(&state.metrics));
 
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
+    let path = req.uri().path();
+    let method = req.method();
     let client_ip = extract_client_ip(
         req.headers(),
         &peer,
@@ -85,16 +94,16 @@ pub async fn handle_request(
 
     if state.config.security.enabled
         && state.config.security.block_trace_method
-        && (method == Method::TRACE || method.as_str().eq_ignore_ascii_case("TRACK"))
+        && (*method == Method::TRACE || method.as_str().eq_ignore_ascii_case("TRACK"))
     {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
     }
 
-    if path == state.config.metrics.health_path && (method == Method::GET || method == Method::HEAD) {
+    if path == state.config.metrics.health_path && (*method == Method::GET || *method == Method::HEAD) {
         return handle_health(&state, &peer, client_ip);
     }
 
-    if state.shield.is_blocked(&path) {
+    if state.shield.is_blocked(path) {
         Metrics::inc(&state.metrics.shield_blocked);
         return text_response(
             StatusCode::from_u16(state.shield.status_code()).unwrap_or(StatusCode::FORBIDDEN),
@@ -102,30 +111,38 @@ pub async fn handle_request(
         );
     }
 
-    if !state.rate_limiter.check(client_ip, &path) {
+    if !state.rate_limiter.check(client_ip, path) {
         Metrics::inc(&state.metrics.rate_limited);
         return rate_limited_response();
     }
 
-    if method == Method::GET {
-        if let Some(rule_idx) = state.cache.match_rule(&path) {
+    if *method == Method::GET {
+        if let Some(rule_idx) = state.cache.match_rule(path) {
             return handle_cacheable_get(&state, req, client_ip, rule_idx, in_flight).await;
         }
     }
 
-    let permits = match acquire_permits(&state, &path).await {
+    let permits = match acquire_permits(&state, path).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
 
+    let write_path = if state.cache.is_enabled() && is_write_method(method) {
+        Some(path.to_string())
+    } else {
+        None
+    };
+
     let (resp, status) = forward_to_upstream(&state, req, client_ip, permits, in_flight).await;
-    if is_write_method(&method) && status.is_some_and(|s| s.is_success()) {
-        let count = state.cache.invalidate_matching(&path);
-        if count > 0 {
-            state
-                .metrics
-                .cache_invalidations
-                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Some(ref p) = write_path {
+        if status.is_some_and(|s| s.is_success()) {
+            let count = state.cache.invalidate_matching(p);
+            if count > 0 {
+                state
+                    .metrics
+                    .cache_invalidations
+                    .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
     resp
@@ -213,8 +230,7 @@ async fn handle_cacheable_get(
 
     Metrics::inc(&state.metrics.cache_misses);
 
-    let path = req.uri().path().to_string();
-    let permits = match acquire_permits(state, &path).await {
+    let permits = match acquire_permits(state, req.uri().path()).await {
         Ok(p) => p,
         Err(resp) => {
             if let Some(guard) = leader_guard {
@@ -238,18 +254,22 @@ async fn handle_cacheable_get(
         status,
         headers,
         body,
-    } = &buffered
+    } = buffered
     {
         if let Some(cached) = state
             .cache
-            .insert_if_cacheable(key, *status, headers, body)
+            .insert_if_cacheable(key, status, &headers, &body)
             .await
         {
             if let Some(guard) = leader_guard {
                 guard.finish_cached(cached);
             }
-            return build_buffered_response(*status, headers, body.clone(), Some("MISS"));
+            return build_buffered_response(status, headers, body, Some("MISS"));
         }
+        if let Some(guard) = leader_guard {
+            guard.finish_uncacheable();
+        }
+        return build_buffered_response(status, headers, body, Some("BYPASS"));
     }
 
     if let Some(guard) = leader_guard {
@@ -277,7 +297,7 @@ async fn acquire_permits(state: &AppState, path: &str) -> Result<ConcurrencyPerm
 enum UpstreamOutcome {
     Buffered {
         status: StatusCode,
-        headers: Vec<(HeaderName, HeaderValue)>,
+        headers: HeaderMap,
         body: Bytes,
     },
     Streaming(Response<Body>),
@@ -305,7 +325,7 @@ impl UpstreamOutcome {
             } => {
                 drop(permits);
                 drop(in_flight);
-                build_buffered_response(status, &headers, body, cache_tag)
+                build_buffered_response(status, headers, body, cache_tag)
             }
             Self::Streaming(mut resp) => {
                 if let Some(tag) = cache_tag {
@@ -364,34 +384,53 @@ async fn execute_upstream_buffered(
     client_ip: IpAddr,
 ) -> Result<UpstreamOutcome, Response<Body>> {
     let (parts, body) = req.into_parts();
+    let is_head = parts.method == Method::HEAD;
+    let skip_body_collect =
+        matches!(parts.method, Method::GET | Method::HEAD) || body.size_hint().exact() == Some(0);
+
     let path_and_query = parts
         .uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+        .into_parts()
+        .path_and_query
+        .unwrap_or_else(|| axum::http::uri::PathAndQuery::from_static("/"));
 
-    let target_uri: Uri = format!("{}{}", state.upstream_base, path_and_query)
-        .parse()
+    let mut uri_parts = axum::http::uri::Parts::default();
+    uri_parts.scheme = Some(Scheme::HTTP);
+    uri_parts.authority = Some(state.upstream_authority.clone());
+    uri_parts.path_and_query = Some(path_and_query);
+    let target_uri = Uri::from_parts(uri_parts)
         .map_err(|_| text_response(StatusCode::BAD_REQUEST, "Invalid request URI"))?;
 
-    // Collect request body first so slow mobile/POS uploads complete in Rust (~2 KB/conn)
-    // before touching a Swoole/PHP-FPM worker, bounded by `body_read_timeout_secs` against Slowloris.
-    let limited_body = Limited::new(body, state.config.server.max_body_bytes);
-    let body_timeout = Duration::from_secs(state.config.server.body_read_timeout_secs);
-    let req_bytes = match timeout(body_timeout, limited_body.collect()).await {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(err)) => {
-            if err.is::<http_body_util::LengthLimitError>() {
-                return Err(text_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"));
+    // Fast path: skip body collector & Tokio timer wheel on GET/HEAD/empty-body requests.
+    // Otherwise buffer slow mobile/POS uploads in Rust before touching a PHP worker.
+    let req_bytes = if skip_body_collect {
+        Bytes::new()
+    } else {
+        let limited_body = Limited::new(body, state.config.server.max_body_bytes);
+        let body_timeout = Duration::from_secs(state.config.server.body_read_timeout_secs);
+        match timeout(body_timeout, limited_body.collect()).await {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(err)) => {
+                if err.is::<http_body_util::LengthLimitError>() {
+                    return Err(text_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Request body too large",
+                    ));
+                }
+                return Err(text_response(
+                    StatusCode::BAD_REQUEST,
+                    "Failed reading request body",
+                ));
             }
-            return Err(text_response(StatusCode::BAD_REQUEST, "Failed reading request body"));
-        }
-        Err(_) => {
-            return Err(text_response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"));
+            Err(_) => {
+                return Err(text_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Request body timed out",
+                ));
+            }
         }
     };
 
-    let is_head = parts.method == Method::HEAD;
     let mut builder = Request::builder().method(parts.method).uri(target_uri);
     if let Some(headers) = builder.headers_mut() {
         copy_request_headers(
@@ -435,7 +474,7 @@ async fn execute_upstream_buffered(
         state
             .metrics
             .record_upstream_latency(started.elapsed().as_micros() as u64);
-        return build_streaming_outcome(status, &resp_headers, Body::new(upstream_resp.into_body()));
+        return build_streaming_outcome(status, resp_headers, Body::new(upstream_resp.into_body()));
     }
 
     // Buffer normal responses into Rust memory immediately so Swoole's worker is freed
@@ -466,7 +505,7 @@ async fn execute_upstream_buffered(
                 prefix: buffered_frames,
                 tail: incoming,
             });
-            return build_streaming_outcome(status, &resp_headers, stream_body);
+            return build_streaming_outcome(status, resp_headers, stream_body);
         }
         buffered_len += data_len;
         buffered_frames.push_back(frame);
@@ -503,19 +542,13 @@ async fn execute_upstream_buffered(
 
 fn build_streaming_outcome(
     status: StatusCode,
-    resp_headers: &[(HeaderName, HeaderValue)],
+    resp_headers: HeaderMap,
     body: Body,
 ) -> Result<UpstreamOutcome, Response<Body>> {
-    let mut resp = Response::builder().status(status);
-    if let Some(h) = resp.headers_mut() {
-        for (k, v) in resp_headers {
-            h.append(k, v.clone());
-        }
-    }
-    let stream_resp = resp
-        .body(body)
-        .map_err(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build response"))?;
-    Ok(UpstreamOutcome::Streaming(stream_resp))
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    *resp.headers_mut() = resp_headers;
+    Ok(UpstreamOutcome::Streaming(resp))
 }
 
 struct PrefixThenTailBody {
@@ -580,12 +613,9 @@ fn filter_response_headers(
     src: &HeaderMap,
     keep_content_length: bool,
     security: &SecurityConfig,
-) -> Vec<(HeaderName, HeaderValue)> {
+) -> HeaderMap {
     let conn_tokens = connection_header_tokens(src);
-    let mut out = Vec::with_capacity(src.len() + 3);
-    let mut has_nosniff = false;
-    let mut has_frame_opts = false;
-    let mut has_referrer = false;
+    let mut out = HeaderMap::with_capacity(src.len() + 3);
 
     for (name, value) in src.iter() {
         let lower = name.as_str();
@@ -601,34 +631,27 @@ fn filter_response_headers(
         {
             continue;
         }
-        if *name == X_CONTENT_TYPE_OPTIONS {
-            has_nosniff = true;
-        } else if *name == X_FRAME_OPTIONS {
-            has_frame_opts = true;
-        } else if *name == REFERRER_POLICY {
-            has_referrer = true;
-        }
-        out.push((name.clone(), value.clone()));
+        out.append(name, value.clone());
     }
 
     if security.enabled && security.add_default_headers {
-        if !has_nosniff {
-            out.push((
+        if !out.contains_key(&X_CONTENT_TYPE_OPTIONS) {
+            out.insert(
                 X_CONTENT_TYPE_OPTIONS.clone(),
                 HeaderValue::from_static("nosniff"),
-            ));
+            );
         }
-        if !has_frame_opts {
-            out.push((
+        if !out.contains_key(&X_FRAME_OPTIONS) {
+            out.insert(
                 X_FRAME_OPTIONS.clone(),
                 HeaderValue::from_static("SAMEORIGIN"),
-            ));
+            );
         }
-        if !has_referrer {
-            out.push((
+        if !out.contains_key(&REFERRER_POLICY) {
+            out.insert(
                 REFERRER_POLICY.clone(),
                 HeaderValue::from_static("strict-origin-when-cross-origin"),
-            ));
+            );
         }
     }
 
@@ -687,27 +710,27 @@ fn is_write_method(method: &Method) -> bool {
 }
 
 fn build_cached_response(cached: &CachedResponse, tag: &'static str) -> Response<Body> {
-    build_buffered_response(cached.status, &cached.headers, cached.body.clone(), Some(tag))
+    build_buffered_response(
+        cached.status,
+        cached.headers.clone(),
+        cached.body.clone(),
+        Some(tag),
+    )
 }
 
 fn build_buffered_response(
     status: StatusCode,
-    headers: &[(HeaderName, HeaderValue)],
+    mut headers: HeaderMap,
     body: Bytes,
     cache_tag: Option<&'static str>,
 ) -> Response<Body> {
-    let mut builder = Response::builder().status(status);
-    if let Some(h) = builder.headers_mut() {
-        for (k, v) in headers {
-            h.append(k, v.clone());
-        }
-        if let Some(tag) = cache_tag {
-            h.insert(X_CACHE_HEADER.clone(), HeaderValue::from_static(tag));
-        }
+    if let Some(tag) = cache_tag {
+        headers.insert(X_CACHE_HEADER.clone(), HeaderValue::from_static(tag));
     }
-    builder
-        .body(Body::from(body))
-        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error"))
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = status;
+    *resp.headers_mut() = headers;
+    resp
 }
 
 fn rate_limited_response() -> Response<Body> {

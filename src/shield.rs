@@ -38,14 +38,29 @@ impl Shield {
     /// Returns true if the path matches common scanner/exploit probe patterns,
     /// including percent-encoded (`%2e`), backslash, and null-byte (`%00`) bypass attempts.
     pub fn is_blocked(&self, path: &str) -> bool {
-        if !self.enabled {
+        if !self.enabled || path == "/" {
             return false;
         }
+        // Zero-allocation fast path for clean lowercase paths (99.9% of normal ERP traffic).
+        if !path
+            .bytes()
+            .any(|b| matches!(b, b'A'..=b'Z' | b'%' | b'\\' | b'\0'))
+            && !path.contains("//")
+            && !path.contains("/.")
+            && !path.ends_with('/')
+        {
+            return self.matches_normalized(path);
+        }
+
         let decoded = decode_path_for_shield(path);
         if decoded.contains('\0') {
             return true;
         }
         let normalized = normalize_path_for_shield(&decoded);
+        self.matches_normalized(&normalized)
+    }
+
+    fn matches_normalized(&self, normalized: &str) -> bool {
         if self
             .blocked_prefixes
             .iter()

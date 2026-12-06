@@ -1,7 +1,7 @@
 use crate::config::{CacheConfig, CacheRule, route_matches_prefix};
 use bytes::Bytes;
 use dashmap::DashMap;
-use hyper::header::{AUTHORIZATION, ACCEPT_ENCODING, CACHE_CONTROL, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, SET_COOKIE, VARY};
+use hyper::header::{AUTHORIZATION, ACCEPT_ENCODING, CACHE_CONTROL, COOKIE, HOST, HeaderMap, SET_COOKIE, VARY};
 use hyper::StatusCode;
 use moka::Expiry;
 use moka::future::Cache;
@@ -24,7 +24,7 @@ pub struct CacheKey {
 #[derive(Debug, Clone)]
 pub struct CachedResponse {
     pub status: StatusCode,
-    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub headers: HeaderMap,
     pub body: Bytes,
     pub fresh_until: Instant,
     pub total_ttl: Duration,
@@ -228,7 +228,7 @@ impl ResponseCache {
         &self,
         key: CacheKey,
         status: StatusCode,
-        headers: &[(HeaderName, HeaderValue)],
+        headers: &HeaderMap,
         body: &Bytes,
     ) -> Option<CachedResponse> {
         if status != StatusCode::OK || body.len() > self.max_object_bytes {
@@ -244,7 +244,7 @@ impl ResponseCache {
         let stale_dur = Duration::from_secs(rule.stale_secs);
         let entry = CachedResponse {
             status,
-            headers: headers.to_vec(),
+            headers: headers.clone(),
             body: body.clone(),
             fresh_until: Instant::now() + fresh_dur,
             total_ttl: fresh_dur + stale_dur,
@@ -331,24 +331,22 @@ fn hash_auth_headers(headers: &HeaderMap) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn has_uncacheable_headers(headers: &[(HeaderName, HeaderValue)], vary_by_auth: bool) -> bool {
-    for (name, value) in headers {
-        if *name == SET_COOKIE {
-            return true;
-        }
-        if *name == VARY {
-            if let Ok(text) = value.to_str() {
-                if text.split(',').any(|part| part.trim() == "*") {
-                    return true;
-                }
+fn has_uncacheable_headers(headers: &HeaderMap, vary_by_auth: bool) -> bool {
+    if headers.contains_key(SET_COOKIE) {
+        return true;
+    }
+    for value in headers.get_all(VARY) {
+        if let Ok(text) = value.to_str() {
+            if text.split(',').any(|part| part.trim() == "*") {
+                return true;
             }
         }
-        if *name == CACHE_CONTROL {
-            if let Ok(text) = value.to_str() {
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("no-store") || (!vary_by_auth && lower.contains("private")) {
-                    return true;
-                }
+    }
+    for value in headers.get_all(CACHE_CONTROL) {
+        if let Ok(text) = value.to_str() {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("no-store") || (!vary_by_auth && lower.contains("private")) {
+                return true;
             }
         }
     }
@@ -358,6 +356,7 @@ fn has_uncacheable_headers(headers: &[(HeaderName, HeaderValue)], vary_by_auth: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyper::header::HeaderValue;
 
     fn test_cache(vary_by_auth: bool) -> ResponseCache {
         let cfg = CacheConfig {
@@ -382,7 +381,8 @@ mod tests {
         let key = cache.build_key(0, "/api/settings", &HeaderMap::new());
         let body = Bytes::from_static(b"{}");
 
-        let with_cookie = vec![(SET_COOKIE, HeaderValue::from_static("sid=abc"))];
+        let mut with_cookie = HeaderMap::new();
+        with_cookie.insert(SET_COOKIE, HeaderValue::from_static("sid=abc"));
         assert!(
             cache
                 .insert_if_cacheable(key.clone(), StatusCode::OK, &with_cookie, &body)
@@ -390,7 +390,8 @@ mod tests {
                 .is_none()
         );
 
-        let no_store = vec![(CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"))];
+        let mut no_store = HeaderMap::new();
+        no_store.insert(CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"));
         assert!(
             cache
                 .insert_if_cacheable(key.clone(), StatusCode::OK, &no_store, &body)
@@ -398,7 +399,8 @@ mod tests {
                 .is_none()
         );
 
-        let vary_star = vec![(VARY, HeaderValue::from_static("*"))];
+        let mut vary_star = HeaderMap::new();
+        vary_star.insert(VARY, HeaderValue::from_static("*"));
         assert!(
             cache
                 .insert_if_cacheable(key.clone(), StatusCode::OK, &vary_star, &body)
@@ -408,7 +410,7 @@ mod tests {
 
         assert!(
             cache
-                .insert_if_cacheable(key.clone(), StatusCode::OK, &[], &body)
+                .insert_if_cacheable(key.clone(), StatusCode::OK, &HeaderMap::new(), &body)
                 .await
                 .is_some()
         );
@@ -421,7 +423,7 @@ mod tests {
         let headers = HeaderMap::new();
         let k1 = cache.build_key(0, "/api/settings", &headers);
         cache
-            .insert_if_cacheable(k1.clone(), StatusCode::OK, &[], &Bytes::from_static(b"v1"))
+            .insert_if_cacheable(k1.clone(), StatusCode::OK, &headers, &Bytes::from_static(b"v1"))
             .await;
         assert!(cache.get(&k1).await.is_some());
 
