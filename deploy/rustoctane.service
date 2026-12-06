@@ -1,0 +1,21 @@
+[Unit]
+Description=RustOctane Edge Gateway for Laravel Octane
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+ExecStart=/usr/local/bin/rustoctane --config /etc/rustoctane/config.toml
+Environment=RUST_LOG=rustoctane=info
+Restart=always
+RestartSec=2
+LimitNOFILE=65535
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+/target
+/dist
+Cargo.lock
+config.toml
+*.log
+swoole-src-6.3.0/

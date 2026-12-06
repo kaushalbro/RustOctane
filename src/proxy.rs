@@ -1,0 +1,590 @@
+use crate::cache::{CachedResponse, FlightRole, LeaderGuard, ResponseCache};
+use crate::concurrency::{ConcurrencyGuard, ConcurrencyPermits};
+use crate::config::Config;
+use crate::metrics::{InFlightGuard, Metrics};
+use crate::shield::{RateLimiter, Shield, extract_client_ip};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Body as HttpBody, Frame, Incoming};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
+use tracing::warn;
+
+type UpstreamClient = Client<HttpConnector, Full<Bytes>>;
+
+static X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-rustoctane-cache");
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<Config>,
+    pub upstream_base: String,
+    pub client: UpstreamClient,
+    pub shield: Arc<Shield>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub concurrency: Arc<ConcurrencyGuard>,
+    pub cache: Arc<ResponseCache>,
+    pub metrics: Arc<Metrics>,
+}
+
+impl AppState {
+    pub fn new(config: Config) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(true);
+        connector.set_nodelay(true);
+        connector.set_keepalive(Some(Duration::from_secs(30)));
+
+        let client = Client::builder(TokioExecutor::new())
+            .pool_max_idle_per_host(config.server.pool_max_idle_per_host)
+            .pool_idle_timeout(Duration::from_secs(config.server.pool_idle_timeout_secs))
+            .build(connector);
+
+        let upstream_base = config.server.upstream_url.trim_end_matches('/').to_string();
+
+        Self {
+            shield: Arc::new(Shield::new(&config.shield)),
+            rate_limiter: Arc::new(RateLimiter::new(&config.rate_limit)),
+            concurrency: Arc::new(ConcurrencyGuard::new(&config.concurrency)),
+            cache: Arc::new(ResponseCache::new(&config.cache)),
+            metrics: Arc::new(Metrics::new()),
+            upstream_base,
+            client,
+            config: Arc::new(config),
+        }
+    }
+}
+
+pub async fn handle_request(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    req: Request<Body>,
+) -> Response<Body> {
+    Metrics::inc(&state.metrics.requests_total);
+    let _in_flight = InFlightGuard::new(&state.metrics.active_in_flight);
+
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let client_ip = extract_client_ip(
+        req.headers(),
+        peer_addr,
+        state.config.server.trust_proxy_headers,
+    );
+
+    if path == state.config.metrics.health_path && (method == Method::GET || method == Method::HEAD) {
+        return handle_health(&state, peer_addr, client_ip);
+    }
+
+    if state.shield.is_blocked(&path) {
+        Metrics::inc(&state.metrics.shield_blocked);
+        return text_response(
+            StatusCode::from_u16(state.shield.status_code()).unwrap_or(StatusCode::FORBIDDEN),
+            "Blocked by RustOctane shield",
+        );
+    }
+
+    if !state.rate_limiter.check(client_ip, &path) {
+        Metrics::inc(&state.metrics.rate_limited);
+        return rate_limited_response();
+    }
+
+    if method == Method::GET {
+        if let Some(rule_idx) = state.cache.match_rule(&path) {
+            return handle_cacheable_get(&state, req, client_ip, rule_idx).await;
+        }
+    }
+
+    let permits = match acquire_permits(&state, &path).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let (resp, status) = forward_to_upstream(&state, req, client_ip, permits).await;
+    if is_write_method(&method) && status.is_some_and(|s| s.is_success()) {
+        let count = state.cache.invalidate_matching(&path);
+        if count > 0 {
+            state
+                .metrics
+                .cache_invalidations
+                .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    resp
+}
+
+fn handle_health(state: &AppState, peer_addr: SocketAddr, client_ip: IpAddr) -> Response<Body> {
+    if state.config.metrics.loopback_only && (!peer_addr.ip().is_loopback() || !client_ip.is_loopback()) {
+        return text_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
+    let payload = serde_json::to_vec_pretty(&state.metrics.snapshot())
+        .unwrap_or_else(|_| b"{\"status\":\"ok\"}".to_vec());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Serialization error"))
+}
+
+async fn handle_cacheable_get(
+    state: &AppState,
+    req: Request<Body>,
+    client_ip: IpAddr,
+    rule_idx: usize,
+) -> Response<Body> {
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let key = state.cache.build_key(rule_idx, path_and_query, req.headers());
+
+    if let Some(cached) = state.cache.get(&key).await {
+        Metrics::inc(&state.metrics.cache_hits);
+        return build_cached_response(&cached, "HIT");
+    }
+
+    let leader_guard: Option<LeaderGuard> = if state.cache.single_flight_enabled(rule_idx) {
+        match state.cache.enter_single_flight(key.clone()) {
+            FlightRole::Leader(guard) => Some(guard),
+            FlightRole::Follower(flight) => {
+                if let Some(cached) = ResponseCache::wait_for_flight(&flight).await {
+                    Metrics::inc(&state.metrics.cache_hits);
+                    Metrics::inc(&state.metrics.single_flight_coalesced);
+                    return build_cached_response(&cached, "COALESCED");
+                }
+                // Leader did not produce a cacheable response; fall through to direct upstream.
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    Metrics::inc(&state.metrics.cache_misses);
+
+    let path = req.uri().path().to_string();
+    let permits = match acquire_permits(state, &path).await {
+        Ok(p) => p,
+        Err(resp) => {
+            if let Some(guard) = leader_guard {
+                guard.finish_uncacheable();
+            }
+            return resp;
+        }
+    };
+
+    let buffered = match execute_upstream_buffered(state, req, client_ip).await {
+        Ok(res) => res,
+        Err(err_resp) => {
+            if let Some(guard) = leader_guard {
+                guard.finish_uncacheable();
+            }
+            return err_resp;
+        }
+    };
+
+    if let UpstreamOutcome::Buffered {
+        status,
+        headers,
+        body,
+    } = &buffered
+    {
+        if let Some(cached) = state
+            .cache
+            .insert_if_cacheable(key, *status, headers, body)
+            .await
+        {
+            if let Some(guard) = leader_guard {
+                guard.finish_cached(cached);
+            }
+            return build_buffered_response(*status, headers, body.clone(), Some("MISS"));
+        }
+    }
+
+    if let Some(guard) = leader_guard {
+        guard.finish_uncacheable();
+    }
+
+    buffered.into_response(Some("BYPASS"), permits)
+}
+
+async fn acquire_permits(state: &AppState, path: &str) -> Result<ConcurrencyPermits, Response<Body>> {
+    match state.concurrency.acquire(path).await {
+        Ok(permits) => Ok(permits),
+        Err(()) => {
+            Metrics::inc(&state.metrics.concurrency_rejected);
+            Err(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header("retry-after", "2")
+                .header("content-type", "text/plain")
+                .body(Body::from("Server busy; please retry shortly"))
+                .unwrap_or_else(|_| text_response(StatusCode::SERVICE_UNAVAILABLE, "Server busy")))
+        }
+    }
+}
+
+enum UpstreamOutcome {
+    Buffered {
+        status: StatusCode,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        body: Bytes,
+    },
+    Streaming(Response<Body>),
+}
+
+impl UpstreamOutcome {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Buffered { status, .. } => *status,
+            Self::Streaming(resp) => resp.status(),
+        }
+    }
+
+    fn into_response(
+        self,
+        cache_tag: Option<&'static str>,
+        permits: ConcurrencyPermits,
+    ) -> Response<Body> {
+        match self {
+            Self::Buffered {
+                status,
+                headers,
+                body,
+            } => {
+                drop(permits);
+                build_buffered_response(status, &headers, body, cache_tag)
+            }
+            Self::Streaming(mut resp) => {
+                if let Some(tag) = cache_tag {
+                    resp.headers_mut()
+                        .insert(X_CACHE_HEADER.clone(), HeaderValue::from_static(tag));
+                }
+                resp.map(|inner| Body::new(PermitHoldingBody { inner, _permits: permits }))
+            }
+        }
+    }
+}
+
+struct PermitHoldingBody {
+    inner: Body,
+    _permits: ConcurrencyPermits,
+}
+
+impl HttpBody for PermitHoldingBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+}
+
+async fn forward_to_upstream(
+    state: &AppState,
+    req: Request<Body>,
+    client_ip: IpAddr,
+    permits: ConcurrencyPermits,
+) -> (Response<Body>, Option<StatusCode>) {
+    match execute_upstream_buffered(state, req, client_ip).await {
+        Ok(outcome) => {
+            let status = outcome.status();
+            (outcome.into_response(None, permits), Some(status))
+        }
+        Err(err_resp) => (err_resp, None),
+    }
+}
+
+async fn execute_upstream_buffered(
+    state: &AppState,
+    req: Request<Body>,
+    client_ip: IpAddr,
+) -> Result<UpstreamOutcome, Response<Body>> {
+    let (parts, body) = req.into_parts();
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+
+    let target_uri: Uri = format!("{}{}", state.upstream_base, path_and_query)
+        .parse()
+        .map_err(|_| text_response(StatusCode::BAD_REQUEST, "Invalid request URI"))?;
+
+    // Collect request body first so slow mobile/POS uploads complete in Rust (~2 KB/conn)
+    // before touching a Swoole PHP worker.
+    let limited_body = Limited::new(body, state.config.server.max_body_bytes);
+    let req_bytes = limited_body
+        .collect()
+        .await
+        .map_err(|err| {
+            if err.is::<http_body_util::LengthLimitError>() {
+                text_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
+            } else {
+                text_response(StatusCode::BAD_REQUEST, "Failed reading request body")
+            }
+        })?
+        .to_bytes();
+
+    let mut builder = Request::builder().method(parts.method).uri(target_uri);
+    if let Some(headers) = builder.headers_mut() {
+        copy_request_headers(&parts.headers, headers, client_ip);
+    }
+
+    let upstream_req = builder
+        .body(Full::new(req_bytes))
+        .map_err(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build upstream request"))?;
+
+    let started = Instant::now();
+    let timeout_dur = Duration::from_secs(state.config.server.upstream_timeout_secs);
+    let upstream_resp = match timeout(timeout_dur, state.client.request(upstream_req)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            Metrics::inc(&state.metrics.upstream_errors);
+            warn!(error = %err, "upstream request failed");
+            return Err(text_response(StatusCode::BAD_GATEWAY, "Bad Gateway"));
+        }
+        Err(_) => {
+            Metrics::inc(&state.metrics.upstream_errors);
+            warn!("upstream request timed out");
+            return Err(text_response(StatusCode::GATEWAY_TIMEOUT, "Gateway Timeout"));
+        }
+    };
+
+    let status = upstream_resp.status();
+    let resp_headers = filter_response_headers(upstream_resp.headers());
+
+    if should_stream_response(upstream_resp.headers(), state.config.server.max_response_buffer_bytes) {
+        state
+            .metrics
+            .record_upstream_latency(started.elapsed().as_micros() as u64);
+        return build_streaming_outcome(status, &resp_headers, Body::new(upstream_resp.into_body()));
+    }
+
+    // Buffer normal responses into Rust memory immediately so Swoole's worker is freed
+    // even if the downstream client downloads slowly. Fall back to streaming if a chunked
+    // response exceeds `max_response_buffer_bytes`.
+    let mut incoming = upstream_resp.into_body();
+    let max_buf = state.config.server.max_response_buffer_bytes;
+    let mut buffered_frames: VecDeque<Frame<Bytes>> = VecDeque::new();
+    let mut buffered_len: usize = 0;
+
+    while let Some(frame_res) = incoming.frame().await {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(err) => {
+                Metrics::inc(&state.metrics.upstream_errors);
+                warn!(error = %err, "failed reading upstream response body");
+                return Err(text_response(StatusCode::BAD_GATEWAY, "Upstream body error"));
+            }
+        };
+
+        let data_len = frame.data_ref().map_or(0, Bytes::len);
+        if buffered_len.saturating_add(data_len) > max_buf {
+            buffered_frames.push_back(frame);
+            state
+                .metrics
+                .record_upstream_latency(started.elapsed().as_micros() as u64);
+            let stream_body = Body::new(PrefixThenTailBody {
+                prefix: buffered_frames,
+                tail: incoming,
+            });
+            return build_streaming_outcome(status, &resp_headers, stream_body);
+        }
+        buffered_len += data_len;
+        buffered_frames.push_back(frame);
+    }
+
+    let mut total = bytes::BytesMut::with_capacity(buffered_len);
+    for frame in buffered_frames {
+        if let Ok(chunk) = frame.into_data() {
+            total.extend_from_slice(&chunk);
+        }
+    }
+
+    state
+        .metrics
+        .record_upstream_latency(started.elapsed().as_micros() as u64);
+
+    Ok(UpstreamOutcome::Buffered {
+        status,
+        headers: resp_headers,
+        body: total.freeze(),
+    })
+}
+
+fn build_streaming_outcome(
+    status: StatusCode,
+    resp_headers: &[(HeaderName, HeaderValue)],
+    body: Body,
+) -> Result<UpstreamOutcome, Response<Body>> {
+    let mut resp = Response::builder().status(status);
+    if let Some(h) = resp.headers_mut() {
+        for (k, v) in resp_headers {
+            h.append(k, v.clone());
+        }
+    }
+    let stream_resp = resp
+        .body(body)
+        .map_err(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to build response"))?;
+    Ok(UpstreamOutcome::Streaming(stream_resp))
+}
+
+struct PrefixThenTailBody {
+    prefix: VecDeque<Frame<Bytes>>,
+    tail: Incoming,
+}
+
+impl HttpBody for PrefixThenTailBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(frame) = self.prefix.pop_front() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        Pin::new(&mut self.tail).poll_frame(cx)
+    }
+}
+
+fn copy_request_headers(src: &HeaderMap, dst: &mut HeaderMap, client_ip: IpAddr) {
+    let conn_tokens = connection_header_tokens(src);
+
+    for (name, value) in src.iter() {
+        let lower = name.as_str();
+        if is_hop_by_hop(lower) || conn_tokens.iter().any(|t| t == lower) || lower == "content-length" {
+            continue;
+        }
+        dst.append(name, value.clone());
+    }
+
+    if !dst.contains_key("x-real-ip") {
+        if let Ok(val) = HeaderValue::from_str(&client_ip.to_string()) {
+            dst.insert(HeaderName::from_static("x-real-ip"), val);
+        }
+    }
+    if !dst.contains_key("x-forwarded-for") {
+        if let Ok(val) = HeaderValue::from_str(&client_ip.to_string()) {
+            dst.insert(HeaderName::from_static("x-forwarded-for"), val);
+        }
+    }
+}
+
+fn filter_response_headers(src: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+    let conn_tokens = connection_header_tokens(src);
+    let mut out = Vec::with_capacity(src.len());
+    for (name, value) in src.iter() {
+        let lower = name.as_str();
+        if is_hop_by_hop(lower)
+            || conn_tokens.iter().any(|t| t == lower)
+            || lower == "content-length"
+        {
+            continue;
+        }
+        out.push((name.clone(), value.clone()));
+    }
+    out
+}
+
+fn connection_header_tokens(headers: &HeaderMap) -> Vec<String> {
+    headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_hop_by_hop(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn should_stream_response(headers: &HeaderMap, max_buffer_bytes: usize) -> bool {
+    if let Some(ct) = headers.get("content-type").and_then(|v| v.to_str().ok()) {
+        if ct.to_ascii_lowercase().starts_with("text/event-stream") {
+            return true;
+        }
+    }
+    if let Some(len) = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+    {
+        return len > max_buffer_bytes;
+    }
+    false
+}
+
+fn is_write_method(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+fn build_cached_response(cached: &CachedResponse, tag: &'static str) -> Response<Body> {
+    build_buffered_response(cached.status, &cached.headers, cached.body.clone(), Some(tag))
+}
+
+fn build_buffered_response(
+    status: StatusCode,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Bytes,
+    cache_tag: Option<&'static str>,
+) -> Response<Body> {
+    let mut builder = Response::builder().status(status);
+    if let Some(h) = builder.headers_mut() {
+        for (k, v) in headers {
+            h.append(k, v.clone());
+        }
+        if let Some(tag) = cache_tag {
+            h.insert(X_CACHE_HEADER.clone(), HeaderValue::from_static(tag));
+        }
+    }
+    builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| text_response(StatusCode::INTERNAL_SERVER_ERROR, "Response build error"))
+}
+
+fn rate_limited_response() -> Response<Body> {
+    Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header("retry-after", "1")
+        .header("content-type", "text/plain")
+        .body(Body::from("Too Many Requests"))
+        .unwrap_or_else(|_| text_response(StatusCode::TOO_MANY_REQUESTS, "Too Many Requests"))
+}
+
+fn text_response(status: StatusCode, msg: &'static str) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain")
+        .body(Body::from(msg))
+        .unwrap_or_else(|_| Response::new(Body::from(msg)))
+}

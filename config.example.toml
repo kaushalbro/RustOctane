@@ -1,0 +1,92 @@
+# RustOctane Production Configuration (for HestiaCP Nginx + Laravel Octane Swoole)
+# Copy this file to /etc/rustoctane/config.toml (or ./config.toml) and adjust as needed.
+
+[server]
+listen_addr = "127.0.0.1:8080"
+upstream_url = "http://127.0.0.1:8000"
+upstream_timeout_secs = 120
+pool_max_idle_per_host = 32
+pool_idle_timeout_secs = 60
+# 50 MiB max upload (matches HestiaCP Nginx client_max_body_size 50M)
+max_body_bytes = 52428800
+# Responses <= 10 MiB are buffered in Rust so Swoole workers free immediately;
+# larger file downloads / SSE stream directly.
+max_response_buffer_bytes = 10485760
+# Reads real client IP from Nginx headers (X-Real-IP / REMOTE_ADDR / rightmost X-Forwarded-For)
+trust_proxy_headers = true
+
+[shield]
+enabled = true
+status_code = 403
+blocked_prefixes = [
+  "/.env",
+  "/.git",
+  "/.svn",
+  "/.hg",
+  "/wp-admin",
+  "/wp-login.php",
+  "/wp-content",
+  "/wp-includes",
+  "/xmlrpc.php",
+  "/phpmyadmin",
+  "/pma",
+  "/cgi-bin",
+]
+blocked_extensions = [".asp", ".aspx", ".jsp", ".cgi"]
+
+[rate_limit]
+enabled = true
+default_rps = 40.0
+default_burst = 80.0
+
+[[rate_limit.rules]]
+prefix = "/login"
+rps = 5.0
+burst = 15.0
+
+[[rate_limit.rules]]
+prefix = "/api/auth"
+rps = 8.0
+burst = 20.0
+
+[concurrency]
+enabled = true
+global_max_in_flight = 256
+global_queue_timeout_ms = 15000
+
+# Isolate heavy ERP reports/exports so 4 simultaneous exports cannot freeze POS/invoices.
+[[concurrency.rules]]
+prefix = "/reports"
+max_concurrent = 2
+queue_timeout_ms = 15000
+
+[[concurrency.rules]]
+prefix = "/export"
+max_concurrent = 2
+queue_timeout_ms = 15000
+
+[cache]
+# Disabled by default ("no moka mode"). Set enabled = true and uncomment ONLY
+# safe, non-transactional GET reference routes when ready.
+enabled = false
+max_capacity_bytes = 67108864 # 64 MiB
+max_object_bytes = 2097152    # 2 MiB
+
+# Example safe reference routes (never add live invoice/stock/ledger routes here):
+# [[cache.rules]]
+# prefix = "/api/settings"
+# ttl_secs = 30
+# vary_by_auth = true
+# invalidate_on_writes = true
+# single_flight = true
+#
+# [[cache.rules]]
+# prefix = "/api/currencies"
+# ttl_secs = 60
+# vary_by_auth = false
+# invalidate_on_writes = true
+# single_flight = true
+
+[metrics]
+health_path = "/_rustoctane/health"
+loopback_only = true
