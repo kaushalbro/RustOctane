@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -94,20 +95,21 @@ impl Metrics {
     }
 }
 
-/// RAII guard so `active_in_flight` always decrements even on early returns or cancelled futures.
-pub struct InFlightGuard<'a> {
-    counter: &'a AtomicU64,
+/// RAII guard so `active_in_flight` always decrements even on early returns, cancellations,
+/// or streaming responses that outlive `handle_request`.
+pub struct InFlightGuard {
+    metrics: Arc<Metrics>,
 }
 
-impl<'a> InFlightGuard<'a> {
-    pub fn new(counter: &'a AtomicU64) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self { counter }
+impl InFlightGuard {
+    pub fn new(metrics: Arc<Metrics>) -> Self {
+        metrics.active_in_flight.fetch_add(1, Ordering::Relaxed);
+        Self { metrics }
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.active_in_flight.fetch_sub(1, Ordering::Relaxed);
     }
 }

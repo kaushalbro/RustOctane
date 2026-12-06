@@ -3,6 +3,8 @@
 Lightweight Rust edge gateway (`axum` + `hyper` + `moka`) designed to sit between **HestiaCP Nginx** and **Laravel Octane (Swoole)** with zero changes to your ERP PHP code.
 
 ## Features
+* **`mimalloc` allocator (enabled by default):** High-concurrency multi-thread memory allocator (disable with `--no-default-features` when cross-compiling static `musl` without `musl-gcc`).
+* **TCP or Unix Domain Socket listener:** Supports `127.0.0.1:8080` or `unix:/run/rustoctane/rustoctane.sock` (eliminates loopback TCP overhead between Nginx and RustOctane).
 * **Slow-client buffering:** Receives slow mobile/POS uploads and buffers normal responses (`<= 10 MiB` by default) in Rust so Swoole PHP workers free immediately; automatically streams larger chunked/SSE responses.
 * **Bot & scanner shield:** Drops common exploit probes (`/.env`, `/.git`, `/wp-login.php`, etc.) before touching PHP.
 * **Per-IP token-bucket rate limiter:** Bounded memory cache (`moka`) with route-specific limits (e.g., `/login`, `/api/auth`).
@@ -20,10 +22,12 @@ A self-contained static `x86_64` Linux bundle (`1.8 MB`) is built at `dist/rusto
    ```
    *(To uninstall cleanly later: `sudo ./uninstall.sh`.)*
 
-2. Point `/etc/nginx/conf.d/octane_erpqc.conf` to `127.0.0.1:8080`:
+2. Point `/etc/nginx/conf.d/octane_erpqc.conf` to `127.0.0.1:8080` (or Unix socket):
    ```nginx
    upstream octane_erpqc {
        server 127.0.0.1:8080;
+       # Or for zero-TCP Unix socket mode (with listen_addr = "unix:/run/rustoctane/rustoctane.sock"):
+       # server unix:/run/rustoctane/rustoctane.sock;
        keepalive 32;
    }
    ```
@@ -35,9 +39,11 @@ A self-contained static `x86_64` Linux bundle (`1.8 MB`) is built at `dist/rusto
 ## Build & Test from Source
 ```bash
 cargo test
+# Native Linux build with mimalloc enabled (best when building directly on your server):
 cargo build --release
-# Optional static musl binary:
-cargo build --release --target x86_64-unknown-linux-musl
+# Optional static musl binary (without C musl-gcc):
+cargo build --release --target x86_64-unknown-linux-musl --no-default-features
 ```
 
 See [GUIDE.md](GUIDE.md) for the full server tuning notes (ZRAM, PHP 8.4 JIT, MySQL, and Octane).
+# RustOctane

@@ -8,15 +8,18 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
-use rustoctane::build_router;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustoctane::config::{CacheRule, ConcurrencyRule, Config, RateLimitRule};
 use rustoctane::proxy::AppState;
+use rustoctane::shield::ClientPeer;
+use rustoctane::{NoDelayTcpListener, build_router};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 
 struct UpstreamMockState {
@@ -134,9 +137,9 @@ async fn spawn_proxy(mut cfg: Config, upstream_addr: SocketAddr) -> SocketAddr {
     cfg.validate().unwrap();
 
     let state = AppState::new(cfg);
-    let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let router = build_router(state).into_make_service_with_connect_info::<ClientPeer>();
+    let listener = NoDelayTcpListener(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let addr = axum::serve::Listener::local_addr(&listener).unwrap();
     tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -303,6 +306,7 @@ async fn cache_single_flight_cookie_bypass_and_write_invalidation() {
     cfg.cache.rules.push(CacheRule {
         prefix: "/api/settings".to_string(),
         ttl_secs: 60,
+        stale_secs: 0,
         vary_by_auth: true,
         invalidate_on_writes: true,
         single_flight: true,
@@ -444,6 +448,226 @@ async fn streams_large_chunked_response_exceeding_buffer_limit() {
     assert_eq!(resp.status(), StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.len(), 4096);
+}
+
+#[tokio::test]
+async fn preserves_content_length_on_head_requests() {
+    let app = Router::new().route(
+        "/file.pdf",
+        axum::routing::head(|| async {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", "12345")
+                .body(Body::empty())
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let proxy_addr = spawn_proxy(Config::default(), upstream_addr).await;
+    let req = Request::builder()
+        .method(Method::HEAD)
+        .uri(format!("http://{proxy_addr}/file.pdf"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = test_client().request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("content-length").unwrap(), "12345");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxies_over_unix_domain_socket() {
+    let upstream_state = Arc::new(UpstreamMockState {
+        hits: AtomicUsize::new(0),
+        version: AtomicUsize::new(1),
+        slow_gate: Notify::new(),
+    });
+    let upstream_addr = spawn_upstream(Arc::clone(&upstream_state)).await;
+
+    let sock_path = std::env::temp_dir().join(format!("rustoctane-test-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock_path);
+
+    let mut cfg = Config::default();
+    cfg.server.listen_addr = format!("unix:{}", sock_path.display());
+    cfg.server.upstream_url = format!("http://{upstream_addr}");
+    cfg.validate().unwrap();
+
+    let state = AppState::new(cfg);
+    let router = build_router(state).into_make_service_with_connect_info::<ClientPeer>();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let stream = UnixStream::connect(&sock_path).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    // 1. Proxied GET over Unix socket preserves Host
+    let req = Request::builder()
+        .uri("/api/orders?status=open")
+        .header("host", "erpqc.vritico.com")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "GET /api/orders?status=open host=erpqc.vritico.com body="
+    );
+
+    // 2. Health endpoint works locally over Unix socket
+    let health_req = Request::builder()
+        .uri("/_rustoctane/health")
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let health_resp = sender.send_request(health_req).await.unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    // 3. Remote X-Forwarded-For over Unix socket is blocked from /_rustoctane/health
+    let remote_health_req = Request::builder()
+        .uri("/_rustoctane/health")
+        .header("host", "localhost")
+        .header("x-forwarded-for", "203.0.113.44")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let remote_health_resp = sender.send_request(remote_health_req).await.unwrap();
+    assert_eq!(remote_health_resp.status(), StatusCode::FORBIDDEN);
+
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[tokio::test]
+async fn security_hardening_strips_server_headers_adds_defaults_and_blocks_trace() {
+    let app = Router::new().route(
+        "/api/ping",
+        get(|| async {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("server", "swoole-http-server")
+                .header("x-powered-by", "PHP/8.4.27")
+                .header("x-frame-options", "DENY")
+                .body(Body::from("pong"))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let proxy_addr = spawn_proxy(Config::default(), upstream_addr).await;
+    let client = test_client();
+
+    let resp = client
+        .get(format!("http://{proxy_addr}/api/ping").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Stripped leaky fingerprints
+    assert!(resp.headers().get("server").is_none());
+    assert!(resp.headers().get("x-powered-by").is_none());
+    // Preserved custom upstream header while adding missing security headers
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        resp.headers().get("referrer-policy").unwrap(),
+        "strict-origin-when-cross-origin"
+    );
+
+    // HTTP TRACE is rejected
+    let trace_req = Request::builder()
+        .method(Method::TRACE)
+        .uri(format!("http://{proxy_addr}/api/ping"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let trace_resp = client.request(trace_req).await.unwrap();
+    assert_eq!(trace_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn stale_while_revalidate_serves_stale_then_refreshes() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&counter);
+    let app = Router::new().route(
+        "/api/currencies",
+        get(move || {
+            let c = Arc::clone(&counter_clone);
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                format!("currencies-v{n}")
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut cfg = Config::default();
+    cfg.rate_limit.enabled = false;
+    cfg.cache.enabled = true;
+    cfg.cache.rules.push(CacheRule {
+        prefix: "/api/currencies".to_string(),
+        ttl_secs: 1,
+        stale_secs: 10,
+        vary_by_auth: false,
+        invalidate_on_writes: false,
+        single_flight: true,
+    });
+    let proxy_addr = spawn_proxy(cfg, upstream_addr).await;
+    let client = test_client();
+
+    let r1 = client
+        .get(format!("http://{proxy_addr}/api/currencies").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r1.headers().get("x-rustoctane-cache").unwrap(), "MISS");
+    assert_eq!(
+        String::from_utf8_lossy(&r1.into_body().collect().await.unwrap().to_bytes()),
+        "currencies-v1"
+    );
+
+    // Wait just past 1s fresh TTL (still well within 10s stale window)
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let r2 = client
+        .get(format!("http://{proxy_addr}/api/currencies").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r2.headers().get("x-rustoctane-cache").unwrap(), "STALE");
+    assert_eq!(
+        String::from_utf8_lossy(&r2.into_body().collect().await.unwrap().to_bytes()),
+        "currencies-v1"
+    );
+
+    // Background refresh completes shortly after and updates cache to v2
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let r3 = client
+        .get(format!("http://{proxy_addr}/api/currencies").parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(r3.headers().get("x-rustoctane-cache").unwrap(), "HIT");
+    assert_eq!(
+        String::from_utf8_lossy(&r3.into_body().collect().await.unwrap().to_bytes()),
+        "currencies-v2"
+    );
 }
 
 #[test]

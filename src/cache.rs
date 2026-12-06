@@ -1,7 +1,7 @@
 use crate::config::{CacheConfig, CacheRule, route_matches_prefix};
 use bytes::Bytes;
 use dashmap::DashMap;
-use hyper::header::{AUTHORIZATION, ACCEPT_ENCODING, CACHE_CONTROL, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, SET_COOKIE};
+use hyper::header::{AUTHORIZATION, ACCEPT_ENCODING, CACHE_CONTROL, COOKIE, HOST, HeaderMap, HeaderName, HeaderValue, SET_COOKIE, VARY};
 use hyper::StatusCode;
 use moka::Expiry;
 use moka::future::Cache;
@@ -26,7 +26,8 @@ pub struct CachedResponse {
     pub status: StatusCode,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
-    pub ttl: Duration,
+    pub fresh_until: Instant,
+    pub total_ttl: Duration,
 }
 
 impl CachedResponse {
@@ -37,6 +38,10 @@ impl CachedResponse {
             .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
             .sum();
         (self.body.len() + headers_bytes + 64).min(u32::MAX as usize) as u32
+    }
+
+    pub fn is_stale(&self) -> bool {
+        Instant::now() > self.fresh_until
     }
 }
 
@@ -49,7 +54,17 @@ impl Expiry<CacheKey, CachedResponse> for RuleExpiry {
         value: &CachedResponse,
         _created_at: Instant,
     ) -> Option<Duration> {
-        Some(value.ttl)
+        Some(value.total_ttl)
+    }
+
+    fn expire_after_update(
+        &self,
+        _key: &CacheKey,
+        value: &CachedResponse,
+        _updated_at: Instant,
+        _duration_until_expiry: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(value.total_ttl)
     }
 }
 
@@ -106,12 +121,24 @@ impl Drop for LeaderGuard {
     }
 }
 
+pub struct SwrGuard {
+    key: CacheKey,
+    swr_refreshing: Arc<DashMap<CacheKey, ()>>,
+}
+
+impl Drop for SwrGuard {
+    fn drop(&mut self) {
+        self.swr_refreshing.remove(&self.key);
+    }
+}
+
 pub struct ResponseCache {
     enabled: bool,
     max_object_bytes: usize,
     rules: Vec<CompiledRule>,
     store: Cache<CacheKey, CachedResponse>,
     in_flight: Arc<DashMap<CacheKey, Arc<Flight>>>,
+    swr_refreshing: Arc<DashMap<CacheKey, ()>>,
 }
 
 impl ResponseCache {
@@ -138,6 +165,7 @@ impl ResponseCache {
             rules,
             store,
             in_flight: Arc::new(DashMap::new()),
+            swr_refreshing: Arc::new(DashMap::new()),
         }
     }
 
@@ -212,14 +240,33 @@ impl ResponseCache {
             return None;
         }
 
+        let fresh_dur = self.rule_ttl(key.rule_idx);
+        let stale_dur = Duration::from_secs(rule.stale_secs);
         let entry = CachedResponse {
             status,
             headers: headers.to_vec(),
             body: body.clone(),
-            ttl: self.rule_ttl(key.rule_idx),
+            fresh_until: Instant::now() + fresh_dur,
+            total_ttl: fresh_dur + stale_dur,
         };
         self.store.insert(key, entry.clone()).await;
         Some(entry)
+    }
+
+    /// Claim exclusive permission to refresh a stale entry asynchronously in the background.
+    pub fn try_claim_swr(&self, key: CacheKey) -> Option<SwrGuard> {
+        use dashmap::mapref::entry::Entry;
+
+        match self.swr_refreshing.entry(key.clone()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                slot.insert(());
+                Some(SwrGuard {
+                    key,
+                    swr_refreshing: Arc::clone(&self.swr_refreshing),
+                })
+            }
+        }
     }
 
     /// Coordinate concurrent misses for the same key so only one upstream call runs.
@@ -289,6 +336,13 @@ fn has_uncacheable_headers(headers: &[(HeaderName, HeaderValue)], vary_by_auth: 
         if *name == SET_COOKIE {
             return true;
         }
+        if *name == VARY {
+            if let Ok(text) = value.to_str() {
+                if text.split(',').any(|part| part.trim() == "*") {
+                    return true;
+                }
+            }
+        }
         if *name == CACHE_CONTROL {
             if let Ok(text) = value.to_str() {
                 let lower = text.to_ascii_lowercase();
@@ -313,6 +367,7 @@ mod tests {
             rules: vec![CacheRule {
                 prefix: "/api/settings".to_string(),
                 ttl_secs: 30,
+                stale_secs: 0,
                 vary_by_auth,
                 invalidate_on_writes: true,
                 single_flight: true,
@@ -339,6 +394,14 @@ mod tests {
         assert!(
             cache
                 .insert_if_cacheable(key.clone(), StatusCode::OK, &no_store, &body)
+                .await
+                .is_none()
+        );
+
+        let vary_star = vec![(VARY, HeaderValue::from_static("*"))];
+        assert!(
+            cache
+                .insert_if_cacheable(key.clone(), StatusCode::OK, &vary_star, &body)
                 .await
                 .is_none()
         );

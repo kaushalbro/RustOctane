@@ -1,8 +1,8 @@
 use crate::cache::{CachedResponse, FlightRole, LeaderGuard, ResponseCache};
 use crate::concurrency::{ConcurrencyGuard, ConcurrencyPermits};
-use crate::config::Config;
+use crate::config::{Config, SecurityConfig};
 use crate::metrics::{InFlightGuard, Metrics};
-use crate::shield::{RateLimiter, Shield, extract_client_ip};
+use crate::shield::{ClientPeer, RateLimiter, Shield, extract_client_ip};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
@@ -13,7 +13,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -24,6 +24,9 @@ use tracing::warn;
 type UpstreamClient = Client<HttpConnector, Full<Bytes>>;
 
 static X_CACHE_HEADER: HeaderName = HeaderName::from_static("x-rustoctane-cache");
+static X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
+static X_FRAME_OPTIONS: HeaderName = HeaderName::from_static("x-frame-options");
+static REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -66,22 +69,29 @@ impl AppState {
 
 pub async fn handle_request(
     State(state): State<AppState>,
-    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(peer): ConnectInfo<ClientPeer>,
     req: Request<Body>,
 ) -> Response<Body> {
     Metrics::inc(&state.metrics.requests_total);
-    let _in_flight = InFlightGuard::new(&state.metrics.active_in_flight);
+    let in_flight = InFlightGuard::new(Arc::clone(&state.metrics));
 
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let client_ip = extract_client_ip(
         req.headers(),
-        peer_addr,
+        &peer,
         state.config.server.trust_proxy_headers,
     );
 
+    if state.config.security.enabled
+        && state.config.security.block_trace_method
+        && (method == Method::TRACE || method.as_str().eq_ignore_ascii_case("TRACK"))
+    {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
+    }
+
     if path == state.config.metrics.health_path && (method == Method::GET || method == Method::HEAD) {
-        return handle_health(&state, peer_addr, client_ip);
+        return handle_health(&state, &peer, client_ip);
     }
 
     if state.shield.is_blocked(&path) {
@@ -99,7 +109,7 @@ pub async fn handle_request(
 
     if method == Method::GET {
         if let Some(rule_idx) = state.cache.match_rule(&path) {
-            return handle_cacheable_get(&state, req, client_ip, rule_idx).await;
+            return handle_cacheable_get(&state, req, client_ip, rule_idx, in_flight).await;
         }
     }
 
@@ -108,7 +118,7 @@ pub async fn handle_request(
         Err(resp) => return resp,
     };
 
-    let (resp, status) = forward_to_upstream(&state, req, client_ip, permits).await;
+    let (resp, status) = forward_to_upstream(&state, req, client_ip, permits, in_flight).await;
     if is_write_method(&method) && status.is_some_and(|s| s.is_success()) {
         let count = state.cache.invalidate_matching(&path);
         if count > 0 {
@@ -121,8 +131,8 @@ pub async fn handle_request(
     resp
 }
 
-fn handle_health(state: &AppState, peer_addr: SocketAddr, client_ip: IpAddr) -> Response<Body> {
-    if state.config.metrics.loopback_only && (!peer_addr.ip().is_loopback() || !client_ip.is_loopback()) {
+fn handle_health(state: &AppState, peer: &ClientPeer, client_ip: IpAddr) -> Response<Body> {
+    if state.config.metrics.loopback_only && (!peer.is_trusted_local() || !client_ip.is_loopback()) {
         return text_response(StatusCode::FORBIDDEN, "Forbidden");
     }
     let payload = serde_json::to_vec_pretty(&state.metrics.snapshot())
@@ -139,6 +149,7 @@ async fn handle_cacheable_get(
     req: Request<Body>,
     client_ip: IpAddr,
     rule_idx: usize,
+    in_flight: InFlightGuard,
 ) -> Response<Body> {
     let path_and_query = req
         .uri()
@@ -149,6 +160,37 @@ async fn handle_cacheable_get(
 
     if let Some(cached) = state.cache.get(&key).await {
         Metrics::inc(&state.metrics.cache_hits);
+        if cached.is_stale() {
+            if let Some(swr_guard) = state.cache.try_claim_swr(key.clone()) {
+                let bg_state = state.clone();
+                let bg_uri = req.uri().clone();
+                let bg_headers = req.headers().clone();
+                tokio::spawn(async move {
+                    let _swr = swr_guard;
+                    let mut bg_req = Request::builder().method(Method::GET).uri(bg_uri);
+                    if let Some(h) = bg_req.headers_mut() {
+                        *h = bg_headers;
+                    }
+                    if let Ok(bg_req) = bg_req.body(Body::empty()) {
+                        let path = bg_req.uri().path().to_string();
+                        if let Ok(_permits) = acquire_permits(&bg_state, &path).await {
+                            if let Ok(UpstreamOutcome::Buffered {
+                                status,
+                                headers,
+                                body,
+                            }) = execute_upstream_buffered(&bg_state, bg_req, client_ip).await
+                            {
+                                let _ = bg_state
+                                    .cache
+                                    .insert_if_cacheable(key, status, &headers, &body)
+                                    .await;
+                            }
+                        }
+                    }
+                });
+            }
+            return build_cached_response(&cached, "STALE");
+        }
         return build_cached_response(&cached, "HIT");
     }
 
@@ -214,7 +256,7 @@ async fn handle_cacheable_get(
         guard.finish_uncacheable();
     }
 
-    buffered.into_response(Some("BYPASS"), permits)
+    buffered.into_response(Some("BYPASS"), permits, in_flight)
 }
 
 async fn acquire_permits(state: &AppState, path: &str) -> Result<ConcurrencyPermits, Response<Body>> {
@@ -253,6 +295,7 @@ impl UpstreamOutcome {
         self,
         cache_tag: Option<&'static str>,
         permits: ConcurrencyPermits,
+        in_flight: InFlightGuard,
     ) -> Response<Body> {
         match self {
             Self::Buffered {
@@ -261,6 +304,7 @@ impl UpstreamOutcome {
                 body,
             } => {
                 drop(permits);
+                drop(in_flight);
                 build_buffered_response(status, &headers, body, cache_tag)
             }
             Self::Streaming(mut resp) => {
@@ -268,7 +312,13 @@ impl UpstreamOutcome {
                     resp.headers_mut()
                         .insert(X_CACHE_HEADER.clone(), HeaderValue::from_static(tag));
                 }
-                resp.map(|inner| Body::new(PermitHoldingBody { inner, _permits: permits }))
+                resp.map(|inner| {
+                    Body::new(PermitHoldingBody {
+                        inner,
+                        _permits: permits,
+                        _in_flight: in_flight,
+                    })
+                })
             }
         }
     }
@@ -277,6 +327,7 @@ impl UpstreamOutcome {
 struct PermitHoldingBody {
     inner: Body,
     _permits: ConcurrencyPermits,
+    _in_flight: InFlightGuard,
 }
 
 impl HttpBody for PermitHoldingBody {
@@ -296,11 +347,12 @@ async fn forward_to_upstream(
     req: Request<Body>,
     client_ip: IpAddr,
     permits: ConcurrencyPermits,
+    in_flight: InFlightGuard,
 ) -> (Response<Body>, Option<StatusCode>) {
     match execute_upstream_buffered(state, req, client_ip).await {
         Ok(outcome) => {
             let status = outcome.status();
-            (outcome.into_response(None, permits), Some(status))
+            (outcome.into_response(None, permits, in_flight), Some(status))
         }
         Err(err_resp) => (err_resp, None),
     }
@@ -323,23 +375,31 @@ async fn execute_upstream_buffered(
         .map_err(|_| text_response(StatusCode::BAD_REQUEST, "Invalid request URI"))?;
 
     // Collect request body first so slow mobile/POS uploads complete in Rust (~2 KB/conn)
-    // before touching a Swoole PHP worker.
+    // before touching a Swoole/PHP-FPM worker, bounded by `body_read_timeout_secs` against Slowloris.
     let limited_body = Limited::new(body, state.config.server.max_body_bytes);
-    let req_bytes = limited_body
-        .collect()
-        .await
-        .map_err(|err| {
+    let body_timeout = Duration::from_secs(state.config.server.body_read_timeout_secs);
+    let req_bytes = match timeout(body_timeout, limited_body.collect()).await {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) => {
             if err.is::<http_body_util::LengthLimitError>() {
-                text_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large")
-            } else {
-                text_response(StatusCode::BAD_REQUEST, "Failed reading request body")
+                return Err(text_response(StatusCode::PAYLOAD_TOO_LARGE, "Request body too large"));
             }
-        })?
-        .to_bytes();
+            return Err(text_response(StatusCode::BAD_REQUEST, "Failed reading request body"));
+        }
+        Err(_) => {
+            return Err(text_response(StatusCode::REQUEST_TIMEOUT, "Request body timed out"));
+        }
+    };
 
+    let is_head = parts.method == Method::HEAD;
     let mut builder = Request::builder().method(parts.method).uri(target_uri);
     if let Some(headers) = builder.headers_mut() {
-        copy_request_headers(&parts.headers, headers, client_ip);
+        copy_request_headers(
+            &parts.headers,
+            headers,
+            client_ip,
+            state.config.server.trust_proxy_headers,
+        );
     }
 
     let upstream_req = builder
@@ -363,9 +423,15 @@ async fn execute_upstream_buffered(
     };
 
     let status = upstream_resp.status();
-    let resp_headers = filter_response_headers(upstream_resp.headers());
+    let stream_directly =
+        should_stream_response(upstream_resp.headers(), state.config.server.max_response_buffer_bytes);
+    let resp_headers = filter_response_headers(
+        upstream_resp.headers(),
+        stream_directly || is_head,
+        &state.config.security,
+    );
 
-    if should_stream_response(upstream_resp.headers(), state.config.server.max_response_buffer_bytes) {
+    if stream_directly {
         state
             .metrics
             .record_upstream_latency(started.elapsed().as_micros() as u64);
@@ -406,12 +472,23 @@ async fn execute_upstream_buffered(
         buffered_frames.push_back(frame);
     }
 
-    let mut total = bytes::BytesMut::with_capacity(buffered_len);
-    for frame in buffered_frames {
-        if let Ok(chunk) = frame.into_data() {
-            total.extend_from_slice(&chunk);
+    // Zero-copy fast path when the upstream response fits in a single data frame.
+    let body_bytes = if buffered_frames.len() == 1 {
+        match buffered_frames.pop_front().unwrap().into_data() {
+            Ok(chunk) => chunk,
+            Err(_) => Bytes::new(),
         }
-    }
+    } else if buffered_len == 0 {
+        Bytes::new()
+    } else {
+        let mut total = bytes::BytesMut::with_capacity(buffered_len);
+        for frame in buffered_frames {
+            if let Ok(chunk) = frame.into_data() {
+                total.extend_from_slice(&chunk);
+            }
+        }
+        total.freeze()
+    };
 
     state
         .metrics
@@ -420,7 +497,7 @@ async fn execute_upstream_buffered(
     Ok(UpstreamOutcome::Buffered {
         status,
         headers: resp_headers,
-        body: total.freeze(),
+        body: body_bytes,
     })
 }
 
@@ -461,46 +538,107 @@ impl HttpBody for PrefixThenTailBody {
     }
 }
 
-fn copy_request_headers(src: &HeaderMap, dst: &mut HeaderMap, client_ip: IpAddr) {
+fn copy_request_headers(
+    src: &HeaderMap,
+    dst: &mut HeaderMap,
+    client_ip: IpAddr,
+    trust_proxy_headers: bool,
+) {
     let conn_tokens = connection_header_tokens(src);
 
     for (name, value) in src.iter() {
         let lower = name.as_str();
-        if is_hop_by_hop(lower) || conn_tokens.iter().any(|t| t == lower) || lower == "content-length" {
+        if is_hop_by_hop(lower)
+            || (!conn_tokens.is_empty() && conn_tokens.iter().any(|t| t == lower))
+            || lower == "content-length"
+        {
+            continue;
+        }
+        if !trust_proxy_headers
+            && matches!(lower, "x-real-ip" | "x-forwarded-for" | "remote-addr")
+        {
             continue;
         }
         dst.append(name, value.clone());
     }
 
-    if !dst.contains_key("x-real-ip") {
+    let missing_real_ip = !dst.contains_key("x-real-ip");
+    let missing_xff = !dst.contains_key("x-forwarded-for");
+    if missing_real_ip || missing_xff {
         if let Ok(val) = HeaderValue::from_str(&client_ip.to_string()) {
-            dst.insert(HeaderName::from_static("x-real-ip"), val);
-        }
-    }
-    if !dst.contains_key("x-forwarded-for") {
-        if let Ok(val) = HeaderValue::from_str(&client_ip.to_string()) {
-            dst.insert(HeaderName::from_static("x-forwarded-for"), val);
+            if missing_real_ip {
+                dst.insert(HeaderName::from_static("x-real-ip"), val.clone());
+            }
+            if missing_xff {
+                dst.insert(HeaderName::from_static("x-forwarded-for"), val);
+            }
         }
     }
 }
 
-fn filter_response_headers(src: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
+fn filter_response_headers(
+    src: &HeaderMap,
+    keep_content_length: bool,
+    security: &SecurityConfig,
+) -> Vec<(HeaderName, HeaderValue)> {
     let conn_tokens = connection_header_tokens(src);
-    let mut out = Vec::with_capacity(src.len());
+    let mut out = Vec::with_capacity(src.len() + 3);
+    let mut has_nosniff = false;
+    let mut has_frame_opts = false;
+    let mut has_referrer = false;
+
     for (name, value) in src.iter() {
         let lower = name.as_str();
         if is_hop_by_hop(lower)
-            || conn_tokens.iter().any(|t| t == lower)
-            || lower == "content-length"
+            || (!conn_tokens.is_empty() && conn_tokens.iter().any(|t| t == lower))
+            || (!keep_content_length && lower == "content-length")
         {
             continue;
         }
+        if security.enabled
+            && security.strip_server_headers
+            && matches!(lower, "server" | "x-powered-by")
+        {
+            continue;
+        }
+        if *name == X_CONTENT_TYPE_OPTIONS {
+            has_nosniff = true;
+        } else if *name == X_FRAME_OPTIONS {
+            has_frame_opts = true;
+        } else if *name == REFERRER_POLICY {
+            has_referrer = true;
+        }
         out.push((name.clone(), value.clone()));
     }
+
+    if security.enabled && security.add_default_headers {
+        if !has_nosniff {
+            out.push((
+                X_CONTENT_TYPE_OPTIONS.clone(),
+                HeaderValue::from_static("nosniff"),
+            ));
+        }
+        if !has_frame_opts {
+            out.push((
+                X_FRAME_OPTIONS.clone(),
+                HeaderValue::from_static("SAMEORIGIN"),
+            ));
+        }
+        if !has_referrer {
+            out.push((
+                REFERRER_POLICY.clone(),
+                HeaderValue::from_static("strict-origin-when-cross-origin"),
+            ));
+        }
+    }
+
     out
 }
 
 fn connection_header_tokens(headers: &HeaderMap) -> Vec<String> {
+    if !headers.contains_key("connection") {
+        return Vec::new();
+    }
     headers
         .get_all("connection")
         .iter()

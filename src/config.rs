@@ -1,12 +1,46 @@
 use serde::Deserialize;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenTarget {
+    Tcp(SocketAddr),
+    Unix { path: PathBuf, mode: u32 },
+}
+
+impl ListenTarget {
+    pub fn parse(listen_addr: &str, unix_socket_mode: &str) -> Result<Self, String> {
+        if let Some(raw_path) = listen_addr.strip_prefix("unix:") {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return Err("server.listen_addr 'unix:' path cannot be empty".to_string());
+            }
+            let mode = u32::from_str_radix(unix_socket_mode.trim_start_matches("0o"), 8)
+                .map_err(|e| format!("invalid server.unix_socket_mode '{unix_socket_mode}': {e}"))?;
+            if mode > 0o777 {
+                return Err(format!(
+                    "server.unix_socket_mode '{unix_socket_mode}' must be <= 0777"
+                ));
+            }
+            return Ok(Self::Unix {
+                path: PathBuf::from(trimmed),
+                mode,
+            });
+        }
+
+        let addr = listen_addr
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("invalid server.listen_addr '{listen_addr}': {e}"))?;
+        Ok(Self::Tcp(addr))
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
+    pub security: SecurityConfig,
     pub shield: ShieldConfig,
     pub rate_limit: RateLimitConfig,
     pub concurrency: ConcurrencyConfig,
@@ -18,13 +52,24 @@ pub struct Config {
 #[serde(default)]
 pub struct ServerConfig {
     pub listen_addr: String,
+    pub unix_socket_mode: String,
     pub upstream_url: String,
     pub upstream_timeout_secs: u64,
+    pub body_read_timeout_secs: u64,
     pub pool_max_idle_per_host: usize,
     pub pool_idle_timeout_secs: u64,
     pub max_body_bytes: usize,
     pub max_response_buffer_bytes: usize,
     pub trust_proxy_headers: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub enabled: bool,
+    pub add_default_headers: bool,
+    pub strip_server_headers: bool,
+    pub block_trace_method: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -81,6 +126,8 @@ pub struct CacheConfig {
 pub struct CacheRule {
     pub prefix: String,
     pub ttl_secs: u64,
+    #[serde(default)]
+    pub stale_secs: u64,
     #[serde(default = "default_true")]
     pub vary_by_auth: bool,
     #[serde(default = "default_true")]
@@ -104,6 +151,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            security: SecurityConfig::default(),
             shield: ShieldConfig::default(),
             rate_limit: RateLimitConfig::default(),
             concurrency: ConcurrencyConfig::default(),
@@ -117,13 +165,26 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen_addr: "127.0.0.1:8080".to_string(),
+            unix_socket_mode: "0660".to_string(),
             upstream_url: "http://127.0.0.1:8000".to_string(),
             upstream_timeout_secs: 120,
-            pool_max_idle_per_host: 32,
+            body_read_timeout_secs: 30,
+            pool_max_idle_per_host: 64,
             pool_idle_timeout_secs: 60,
             max_body_bytes: 50 * 1024 * 1024,
             max_response_buffer_bytes: 10 * 1024 * 1024,
             trust_proxy_headers: true,
+        }
+    }
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            add_default_headers: true,
+            strip_server_headers: true,
+            block_trace_method: true,
         }
     }
 }
@@ -216,10 +277,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        self.server
-            .listen_addr
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("invalid server.listen_addr '{}': {e}", self.server.listen_addr))?;
+        ListenTarget::parse(&self.server.listen_addr, &self.server.unix_socket_mode)?;
 
         let uri: hyper::Uri = self
             .server
@@ -324,6 +382,30 @@ mod tests {
     fn rejects_invalid_listen_addr() {
         let mut cfg = Config::default();
         cfg.server.listen_addr = "not-an-ip".to_string();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn parses_unix_socket_listen_target() {
+        let mut cfg = Config::default();
+        cfg.server.listen_addr = "unix:/run/rustoctane/rustoctane.sock".to_string();
+        cfg.server.unix_socket_mode = "0660".to_string();
+        assert!(cfg.validate().is_ok());
+
+        let parsed = ListenTarget::parse(&cfg.server.listen_addr, &cfg.server.unix_socket_mode).unwrap();
+        assert_eq!(
+            parsed,
+            ListenTarget::Unix {
+                path: PathBuf::from("/run/rustoctane/rustoctane.sock"),
+                mode: 0o660,
+            }
+        );
+
+        cfg.server.listen_addr = "unix:   ".to_string();
+        assert!(cfg.validate().is_err());
+
+        cfg.server.listen_addr = "unix:/tmp/test.sock".to_string();
+        cfg.server.unix_socket_mode = "0999".to_string();
         assert!(cfg.validate().is_err());
     }
 }

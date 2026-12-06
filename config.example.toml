@@ -2,18 +2,30 @@
 # Copy this file to /etc/rustoctane/config.toml (or ./config.toml) and adjust as needed.
 
 [server]
+# Use TCP ("127.0.0.1:8080") or Unix Domain Socket ("unix:/run/rustoctane/rustoctane.sock")
 listen_addr = "127.0.0.1:8080"
+unix_socket_mode = "0660"
 upstream_url = "http://127.0.0.1:8000"
 upstream_timeout_secs = 120
-pool_max_idle_per_host = 32
+body_read_timeout_secs = 30
+pool_max_idle_per_host = 64
 pool_idle_timeout_secs = 60
 # 50 MiB max upload (matches HestiaCP Nginx client_max_body_size 50M)
 max_body_bytes = 52428800
-# Responses <= 10 MiB are buffered in Rust so Swoole workers free immediately;
+# Responses <= 10 MiB are buffered in Rust so Swoole/PHP-FPM workers free immediately;
 # larger file downloads / SSE stream directly.
 max_response_buffer_bytes = 10485760
-# Reads real client IP from Nginx headers (X-Real-IP / REMOTE_ADDR / rightmost X-Forwarded-For)
+# Reads real client IP from Nginx headers (REMOTE_ADDR / rightmost X-Forwarded-For / X-Real-IP)
 trust_proxy_headers = true
+
+[security]
+enabled = true
+# Adds X-Content-Type-Options, X-Frame-Options, Referrer-Policy if not already set by Laravel
+add_default_headers = true
+# Strips leaky Server / X-Powered-By headers (e.g. PHP/8.4.27 or swoole-http-server)
+strip_server_headers = true
+# Rejects HTTP TRACE / TRACK requests
+block_trace_method = true
 
 [shield]
 enabled = true
@@ -76,6 +88,7 @@ max_object_bytes = 2097152    # 2 MiB
 # [[cache.rules]]
 # prefix = "/api/settings"
 # ttl_secs = 30
+# stale_secs = 60          # Optional: serve stale <0.1ms while refreshing in background
 # vary_by_auth = true
 # invalidate_on_writes = true
 # single_flight = true
