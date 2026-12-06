@@ -13,9 +13,11 @@ Lightweight Rust edge gateway (`axum` + `hyper` + `moka`) designed to sit betwee
 * **Loopback health & metrics:** `GET /_rustoctane/health` JSON stats (loopback-only by default).
 
 ## Deploy on Your HestiaCP Server (Easy Static Bundle)
-A self-contained static `x86_64` Linux bundle (`1.8 MB`) is built at `dist/rustoctane-linux-x86_64.tar.gz` (zero Rust or `glibc` dependencies on the VPS):
+Prebuilt static `x86_64` Linux release artifacts (zero Rust or `glibc` dependencies on the VPS):
+* `dist/rustoctane` (`3.5 MB` standalone static binary)
+* `dist/rustoctane-linux-x86_64.tar.gz` (`1.5 MB` bundle with `rustoctane`, `config.example.toml`, `rustoctane.service`, `install.sh`, `uninstall.sh`)
 
-1. Copy `dist/rustoctane-linux-x86_64.tar.gz` to your server, extract, and run the installer:
+1. Copy `dist/rustoctane-linux-x86_64.tar.gz` to your server (or clone with `git clone --depth=1 https://github.com/kaushalbro/RustOctane.git`), extract, and run the installer:
    ```bash
    mkdir -p /tmp/rustoctane && tar -xzf rustoctane-linux-x86_64.tar.gz -C /tmp/rustoctane
    cd /tmp/rustoctane && sudo ./install.sh

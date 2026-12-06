@@ -1,5 +1,7 @@
 /target
-/dist
+/dist/*
+!/dist/rustoctane
+!/dist/rustoctane-linux-x86_64.tar.gz
 Cargo.lock
 config.toml
 *.log
